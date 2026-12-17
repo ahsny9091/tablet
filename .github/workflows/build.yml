@@ -1,0 +1,228 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Generate project
+        run: |
+          mkdir -p tm/app/src/main/java/app/tabletmode
+          cd tm
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TabletMode"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "app.tabletmode"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "app.tabletmode"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Tablet Mode"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/tabletmode/MainActivity.kt <<'EOF'
+          package app.tabletmode
+
+          import android.app.Activity
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import rikka.shizuku.Shizuku
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var dpInput: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad * 3, pad, pad)
+
+                  val title = TextView(this)
+                  title.text = "وضع التابلت"
+                  title.textSize = 26f
+                  root.addView(title)
+
+                  dpInput = EditText(this)
+                  dpInput.hint = "العرض بالـ dp (600 أو أكتر)"
+                  dpInput.setText("650")
+                  dpInput.inputType = InputType.TYPE_CLASS_NUMBER
+                  root.addView(dpInput)
+
+                  root.addView(button("تفعيل وضع التابلت") { enable() })
+                  root.addView(button("رجوع للوضع الأصلي") { disable() })
+                  root.addView(button("إعطاء صلاحية Shizuku") { askPermission() })
+
+                  status = TextView(this)
+                  status.textSize = 16f
+                  status.setPadding(0, pad, 0, 0)
+                  root.addView(status)
+                  setContentView(root)
+              }
+
+              private fun button(label: String, action: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnClickListener { action() }
+                  return b
+              }
+
+              private fun say(t: String) = runOnUiThread { status.text = t }
+
+              private fun askPermission() {
+                  if (!Shizuku.pingBinder()) {
+                      say("Shizuku مش شغال. افتح تطبيق Shizuku وشغّله الأول.")
+                      return
+                  }
+                  if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                      say("الصلاحية متاحة بالفعل.")
+                      return
+                  }
+                  Shizuku.requestPermission(100)
+                  say("وافق على الطلب وبعدين اضغط تفعيل.")
+              }
+
+              private fun ready(): Boolean {
+                  if (!Shizuku.pingBinder()) {
+                      say("Shizuku مش شغال. افتح تطبيق Shizuku وشغّله الأول.")
+                      return false
+                  }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      say("اضغط 'إعطاء صلاحية Shizuku' ووافق.")
+                      return false
+                  }
+                  return true
+              }
+
+              private fun sh(cmd: String): String {
+                  val m = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  )
+                  m.isAccessible = true
+                  val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+                  val out = p.inputStream.bufferedReader().readText() +
+                      p.errorStream.bufferedReader().readText()
+                  p.waitFor()
+                  return out.trim()
+              }
+
+              private fun enable() {
+                  if (!ready()) return
+                  val sw = dpInput.text.toString().toIntOrNull() ?: 650
+                  if (sw < 600) {
+                      say("الرقم لازم يكون 600 أو أكتر.")
+                      return
+                  }
+                  thread {
+                      try {
+                          val m = Regex("Physical size: (\\d+)x(\\d+)").find(sh("wm size"))
+                          if (m == null) {
+                              say("معرفتش أقرأ مقاس الشاشة.")
+                              return@thread
+                          }
+                          val smallest = minOf(m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                          val dpi = smallest * 160 / sw
+                          sh("wm density $dpi")
+                          say("تم. الكثافة بقت $dpi. اقفل التطبيقات وافتحها تاني.")
+                      } catch (e: Exception) {
+                          say("خطأ: ${e.message}")
+                      }
+                  }
+              }
+
+              private fun disable() {
+                  if (!ready()) return
+                  thread {
+                      try {
+                          sh("wm density reset; wm size reset")
+                          say("رجعت الإعدادات الأصلية.")
+                      } catch (e: Exception) {
+                          say("خطأ: ${e.message}")
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Build
+        working-directory: tm
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TabletMode-apk
+          path: tm/app/build/outputs/apk/debug/app-debug.apk
