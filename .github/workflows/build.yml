@@ -67,9 +67,11 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
               <application
                   android:label="Tablet Mode"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -96,6 +98,7 @@ jobs:
           import android.widget.Button
           import android.widget.EditText
           import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.TextView
           import rikka.shizuku.Shizuku
           import kotlin.concurrent.thread
@@ -103,9 +106,21 @@ jobs:
           class MainActivity : Activity() {
               private lateinit var status: TextView
               private lateinit var dpInput: EditText
+              private var pending: (() -> String)? = null
+
+              private val permListener = Shizuku.OnRequestPermissionResultListener { _, result ->
+                  if (result == PackageManager.PERMISSION_GRANTED) {
+                      val p = pending
+                      pending = null
+                      if (p != null) exec(false, p) else say("تمت الموافقة. اضغط تفعيل.")
+                  } else {
+                      say("الصلاحية اتمنعت. افتح Shizuku وفعّل Tablet Mode من التطبيقات المصرح لها.")
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  Shizuku.addRequestPermissionResultListener(permListener)
                   val pad = (20 * resources.displayMetrics.density).toInt()
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
@@ -122,15 +137,29 @@ jobs:
                   dpInput.inputType = InputType.TYPE_CLASS_NUMBER
                   root.addView(dpInput)
 
-                  root.addView(button("تفعيل وضع التابلت") { enable() })
-                  root.addView(button("رجوع للوضع الأصلي") { disable() })
-                  root.addView(button("إعطاء صلاحية Shizuku") { askPermission() })
+                  root.addView(button("تفعيل وضع التابلت") {
+                      val sw = dpInput.text.toString().toIntOrNull() ?: 650
+                      exec { enableTask(sw) }
+                  })
+                  root.addView(button("رجوع للوضع الأصلي") {
+                      exec { sh("wm density reset; wm size reset"); "رجعت الإعدادات الأصلية." }
+                  })
+                  root.addView(button("طلب صلاحية Shizuku") { askPermission() })
+                  root.addView(button("فحص الحالة") { diagnose() })
 
                   status = TextView(this)
                   status.textSize = 16f
                   status.setPadding(0, pad, 0, 0)
                   root.addView(status)
-                  setContentView(root)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onDestroy() {
+                  Shizuku.removeRequestPermissionResultListener(permListener)
+                  super.onDestroy()
               }
 
               private fun button(label: String, action: () -> Unit): Button {
@@ -144,27 +173,11 @@ jobs:
 
               private fun askPermission() {
                   if (!Shizuku.pingBinder()) {
-                      say("Shizuku مش شغال. افتح تطبيق Shizuku وشغّله الأول.")
+                      say("Shizuku مش شغال. افتح Shizuku وشغّله الأول.")
                       return
                   }
-                  if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                      say("الصلاحية متاحة بالفعل.")
-                      return
-                  }
+                  pending = null
                   Shizuku.requestPermission(100)
-                  say("وافق على الطلب وبعدين اضغط تفعيل.")
-              }
-
-              private fun ready(): Boolean {
-                  if (!Shizuku.pingBinder()) {
-                      say("Shizuku مش شغال. افتح تطبيق Shizuku وشغّله الأول.")
-                      return false
-                  }
-                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                      say("اضغط 'إعطاء صلاحية Shizuku' ووافق.")
-                      return false
-                  }
-                  return true
               }
 
               private fun sh(cmd: String): String {
@@ -182,39 +195,62 @@ jobs:
                   return out.trim()
               }
 
-              private fun enable() {
-                  if (!ready()) return
-                  val sw = dpInput.text.toString().toIntOrNull() ?: 650
-                  if (sw < 600) {
-                      say("الرقم لازم يكون 600 أو أكتر.")
+              private fun exec(retry: Boolean = true, task: () -> String) {
+                  if (!Shizuku.pingBinder()) {
+                      say("Shizuku مش شغال. افتح Shizuku وشغّله الأول.")
                       return
                   }
                   thread {
                       try {
-                          val m = Regex("Physical size: (\\d+)x(\\d+)").find(sh("wm size"))
-                          if (m == null) {
-                              say("معرفتش أقرأ مقاس الشاشة.")
-                              return@thread
+                          say(task())
+                      } catch (e: Throwable) {
+                          val c = e.cause ?: e
+                          if (c is SecurityException && retry) {
+                              pending = task
+                              Shizuku.requestPermission(100)
+                              say("وافق على طلب الصلاحية وهيتنفذ الأمر لوحده.")
+                          } else {
+                              say("خطأ: ${c.javaClass.simpleName}: ${c.message}")
                           }
-                          val smallest = minOf(m.groupValues[1].toInt(), m.groupValues[2].toInt())
-                          val dpi = smallest * 160 / sw
-                          sh("wm density $dpi")
-                          say("تم. الكثافة بقت $dpi. اقفل التطبيقات وافتحها تاني.")
-                      } catch (e: Exception) {
-                          say("خطأ: ${e.message}")
                       }
                   }
               }
 
-              private fun disable() {
-                  if (!ready()) return
+              private fun enableTask(sw: Int): String {
+                  if (sw < 600) return "الرقم لازم يكون 600 أو أكتر."
+                  val m = Regex("Physical size: (\\d+)x(\\d+)").find(sh("wm size"))
+                      ?: return "معرفتش أقرأ مقاس الشاشة."
+                  val smallest = minOf(m.groupValues[1].toInt(), m.groupValues[2].toInt())
+                  val dpi = smallest * 160 / sw
+                  sh("wm density $dpi")
+                  return "تم. الكثافة بقت $dpi. اقفل التطبيقات وافتحها تاني."
+              }
+
+              private fun diagnose() {
                   thread {
-                      try {
-                          sh("wm density reset; wm size reset")
-                          say("رجعت الإعدادات الأصلية.")
-                      } catch (e: Exception) {
-                          say("خطأ: ${e.message}")
+                      val sb = StringBuilder()
+                      val alive = Shizuku.pingBinder()
+                      sb.append("Shizuku شغال: ").append(alive).append("\n")
+                      if (alive) {
+                          try {
+                              sb.append("إصدار: ").append(Shizuku.getVersion())
+                              sb.append("  uid: ").append(Shizuku.getUid()).append("\n")
+                          } catch (e: Throwable) {
+                              sb.append("info: ").append(e.toString()).append("\n")
+                          }
+                          try {
+                              sb.append("الصلاحية (0 = موافق): ").append(Shizuku.checkSelfPermission()).append("\n")
+                          } catch (e: Throwable) {
+                              sb.append("perm: ").append(e.toString()).append("\n")
+                          }
+                          try {
+                              sb.append("id: ").append(sh("id"))
+                          } catch (e: Throwable) {
+                              val c = e.cause ?: e
+                              sb.append("خطأ: ").append(c.javaClass.simpleName).append(": ").append(c.message)
+                          }
                       }
+                      say(sb.toString())
                   }
               }
           }
@@ -224,5 +260,5 @@ jobs:
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: TabletMode-apk
+          name: TabletMode-apk-v3
           path: tm/app/build/outputs/apk/debug/app-debug.apk
